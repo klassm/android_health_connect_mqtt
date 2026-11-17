@@ -473,6 +473,11 @@ class StepSyncService : LifecycleService() {
                     setPending(null)
                     return
                 }
+                if (DeltaRatePolicy.isImplausible(retry.count, retry.endTime - retry.startTime)) {
+                    Log.w(TAG, "pending record implausible (${retry.count} steps in ${retry.endTime - retry.startTime} ms) — dropping")
+                    setPending(null)
+                    return
+                }
                 if (tryWrite(retry)) {
                     if (calculator.currentLastSteps() == retry.endSteps - retry.count) {
                         calculator.commit(retry)
@@ -495,6 +500,13 @@ class StepSyncService : LifecycleService() {
             when {
                 pendingCovered(pending) -> {
                     Log.i(TAG, "pending record already covered by lastWritten — dropping (endSteps=${pending.endSteps})")
+                    setPending(null)
+                }
+                DeltaRatePolicy.isImplausible(pending.count, pending.endTime - pending.startTime) -> {
+                    // Physically impossible gap = bogus counter value, never
+                    // real walking. Drop it (under-count bias) — keeping it
+                    // parked would retry the same doomed write forever.
+                    Log.w(TAG, "pending record implausible (${pending.count} steps in ${pending.endTime - pending.startTime} ms) — dropping")
                     setPending(null)
                 }
                 tryWrite(pending) -> {
@@ -533,12 +545,20 @@ class StepSyncService : LifecycleService() {
                 SyncStatusHolder.setError(RETRY_MESSAGE)
             }
             is CatchUpPolicy.Decision.Write -> {
-                Log.i(TAG, "baseline catch-up: writing ${decision.count} steps from ${decision.start}")
-                catchUpWritten = tryWrite(DeltaResult.Record(decision.start, decision.end, decision.count, steps))
-                if (catchUpWritten) {
-                    saveLastWrittenIfNewer(steps, now)
-                } else if (pendingWritten && pendingRecord == null) {
-                    setPending(DeltaResult.Record(decision.start, decision.end, decision.count, steps))
+                if (DeltaRatePolicy.isImplausible(decision.count, decision.end - decision.start)) {
+                    // Physically impossible gap = bogus counter value (e.g. a
+                    // doubled stepsTotal). Refuse the write and leave the
+                    // marker untouched — the next real message reconciles
+                    // cleanly against the last true state.
+                    Log.w(TAG, "baseline catch-up gap implausible (${decision.count} steps in ${decision.end - decision.start} ms) — refusing write")
+                } else {
+                    Log.i(TAG, "baseline catch-up: writing ${decision.count} steps from ${decision.start}")
+                    catchUpWritten = tryWrite(DeltaResult.Record(decision.start, decision.end, decision.count, steps))
+                    if (catchUpWritten) {
+                        saveLastWrittenIfNewer(steps, now)
+                    } else if (pendingWritten && pendingRecord == null) {
+                        setPending(DeltaResult.Record(decision.start, decision.end, decision.count, steps))
+                    }
                 }
             }
         }
