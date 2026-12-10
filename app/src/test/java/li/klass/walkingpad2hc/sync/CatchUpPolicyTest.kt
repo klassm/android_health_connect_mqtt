@@ -1,6 +1,7 @@
 package li.klass.walkingpad2hc.sync
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.time.Instant
 import java.time.ZoneId
@@ -25,8 +26,9 @@ class CatchUpPolicyTest {
         lastWritten: LastWritten? = null,
         lastSeen: LastSeen? = null,
         own: OwnStepsSummary? = null,
+        resetDetected: Boolean = false,
     ): CatchUpPolicy.Decision = CatchUpPolicy.decide(
-        CatchUpPolicy.Input(steps, now, zone, lastWritten, lastSeen, own)
+        CatchUpPolicy.Input(steps, now, zone, lastWritten, lastSeen, own, resetDetected)
     )
 
     // ---- zero steps ------------------------------------------------------
@@ -205,6 +207,67 @@ class CatchUpPolicyTest {
         assertEquals(
             CatchUpPolicy.Decision.Defer(todayStart, now, 4_500),
             decide(4_500, lastWritten = null, lastSeen = null, own = null),
+        )
+    }
+
+    // ---- counter reset: new epoch (D8) --------------------------------------
+
+    @Test
+    fun `reset counter writes the new epoch fully - steps posted before the reset are not coverage`() {
+        // The user scenario: 1,000 steps were posted this morning (old epoch);
+        // the treadmill power-cycled; the fresh session reports 500 steps.
+        // The morning steps must NOT swallow the new session's steps.
+        val own = OwnStepsSummary(total = 1_000, latestEndTime = todayMorning, sinceTotal = 0)
+        assertEquals(
+            CatchUpPolicy.Decision.Write(todayMorning, now, 500),
+            decide(500, LastWritten(1_000, todayMorning), LastSeen(1_000, todayMorning), own, resetDetected = true),
+        )
+    }
+
+    @Test
+    fun `reset counter reconciles against epoch records only`() {
+        val own = OwnStepsSummary(total = 1_000, latestEndTime = todayMorning, sinceTotal = 500)
+        assertEquals(
+            CatchUpPolicy.Decision.Write(todayMorning, now, 300),
+            decide(800, LastWritten(1_000, todayMorning), LastSeen(1_000, todayMorning), own, resetDetected = true),
+        )
+    }
+
+    @Test
+    fun `reset counter below epoch coverage is covered`() {
+        val own = OwnStepsSummary(total = 1_000, latestEndTime = todayMorning, sinceTotal = 600)
+        assertEquals(CatchUpPolicy.Decision.Covered, decide(500, own = own, resetDetected = true))
+    }
+
+    @Test
+    fun `reset counter with unreadable HC summary defers`() {
+        assertEquals(
+            CatchUpPolicy.Decision.Defer(todayStart, now, 500),
+            decide(500, own = null, resetDetected = true),
+        )
+    }
+
+    @Test
+    fun `reset counter spreads the unknown interval at a plausible cadence instead of refusing`() {
+        // The reset happened unobserved; a large count over a short interval
+        // is genuine new-epoch walking and must not be refused by the rate gate.
+        val own = OwnStepsSummary(total = 1_000, latestEndTime = now - 30_000, sinceTotal = 0)
+        val decision = decide(2_000, own = own, resetDetected = true) as CatchUpPolicy.Decision.Write
+        assertEquals(now - 500_000, decision.start)
+        assertEquals(2_000, decision.count)
+        assertFalse(DeltaRatePolicy.isImplausible(decision.count, decision.end - decision.start))
+    }
+
+    @Test
+    fun `same-day restart after a reset reconciles against epoch records only`() {
+        // Old epoch posted 1,000 this morning; reset; 500 of the new epoch
+        // posted; app restarts; counter reads 800. The day total (1,500)
+        // must not swallow the 300 genuinely new steps.
+        val lastWritten = LastWritten(500, todayMorning)
+        val own = OwnStepsSummary(total = 1_500, latestEndTime = todayMorning, sinceTotal = 500)
+        assertEquals(
+            CatchUpPolicy.Decision.Write(todayMorning, now, 300),
+            decide(800, lastWritten, own = own),
         )
     }
 }

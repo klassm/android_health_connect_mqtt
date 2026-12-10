@@ -68,8 +68,15 @@ class HealthConnectWriter(private val context: Context) {
      * Steps and latest record end time written by THIS app today (other
      * sources are excluded via the data origin). Used to reconcile a fresh
      * baseline after reinstall so already-written ranges are not duplicated.
+     *
+     * [sinceMillis] marks the start of the current counter epoch (the last
+     * observed counter reset); [OwnStepsSummary.sinceTotal] then holds only
+     * the steps written within that epoch.
      */
-    suspend fun ownStepsSummary(nowMillis: Long = System.currentTimeMillis()): OwnStepsSummary? = try {
+    suspend fun ownStepsSummary(
+        nowMillis: Long = System.currentTimeMillis(),
+        sinceMillis: Long? = null,
+    ): OwnStepsSummary? = try {
         if (HealthConnectClient.getSdkStatus(context) != HealthConnectClient.SDK_AVAILABLE) {
             null
         } else {
@@ -87,6 +94,9 @@ class HealthConnectWriter(private val context: Context) {
             OwnStepsSummary(
                 total = own.sumOf { it.count },
                 latestEndTime = own.maxOfOrNull { it.endTime.toEpochMilli() },
+                sinceTotal = sinceMillis?.let { since ->
+                    own.filter { it.endTime.toEpochMilli() >= since }.sumOf { it.count }
+                },
             )
         }
     } catch (e: Exception) {
@@ -103,4 +113,6 @@ class HealthConnectWriter(private val context: Context) {
 data class OwnStepsSummary(
     val total: Long,
     val latestEndTime: Long?,
+    /** Steps written at/after the current counter epoch started; null when no epoch boundary is known (then it equals [total]). */
+    val sinceTotal: Long? = null,
 )

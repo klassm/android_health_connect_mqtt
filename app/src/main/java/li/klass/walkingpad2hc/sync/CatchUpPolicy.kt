@@ -11,16 +11,20 @@ import li.klass.walkingpad2hc.settings.LastWritten
  * message after a service start establishes the baseline.
  *
  * Invariant: Health Connect must never receive a step range twice. Where the
- * available state is ambiguous (e.g. the treadmill counter may or may not
- * have reset across a restart, or the persisted markers may lag behind
- * reality because the process died between a successful write and
- * persisting the marker), the policy prefers UNDER-counting over
- * duplicating: duplicates are permanent, while missed steps are covered by
- * subsequent delta records.
+ * available state is ambiguous (e.g. the persisted markers may lag behind
+ * reality because the process died between a successful write and persisting
+ * the marker), the policy prefers UNDER-counting over duplicating:
+ * duplicates are permanent, while missed steps are covered by subsequent
+ * delta records.
  *
- * The authoritative source for "what has already been posted" is the app's
- * own Health Connect records for today ([OwnStepsSummary]); the persisted
- * `lastWritten` / `lastSeen` markers are only hints.
+ * The treadmill's counter (`stepsTotal`) is a position within the current
+ * COUNTER EPOCH: a power-cycle starts a fresh epoch (observed Oct 27 total
+ * 11,295 → Oct 28 total 8,867 — a cumulative counter cannot decrease, so
+ * the epoch boundary is real). Health Connect entries carry calendar-day
+ * step counts. The two units must never be subtracted from each other:
+ * after a reset, only own records written within the new epoch count as
+ * already posted — steps posted before the reset belong to a different
+ * epoch and must not swallow the new session's first steps.
  */
 object CatchUpPolicy {
 
@@ -49,6 +53,8 @@ object CatchUpPolicy {
         val lastWritten: LastWritten?,
         val lastSeen: LastSeen?,
         val own: OwnStepsSummary?,
+        /** A counter decrease was observed: a fresh counter epoch begins now. */
+        val resetDetected: Boolean = false,
     )
 
     fun decide(input: Input): Decision {
@@ -62,10 +68,12 @@ object CatchUpPolicy {
             LocalDate.ofInstant(Instant.ofEpochMilli(it.endTime), input.zone)
         }
 
-        val decision = if (lastWritten != null && lastWrittenDay == today) {
-            decideSameDay(steps, now, todayStart, lastWritten, input.own)
-        } else {
-            decideAcrossDays(steps, now, todayStart, lastWritten, input.lastSeen, input.own)
+        val decision = when {
+            input.resetDetected -> decideAfterReset(steps, now, todayStart, input.own)
+            lastWritten != null && lastWrittenDay == today ->
+                decideSameDay(steps, now, todayStart, lastWritten, input.own)
+            else ->
+                decideAcrossDays(steps, now, todayStart, lastWritten, input.lastSeen, input.own)
         }
         // Defense in depth: never write without a successful reconciliation
         // read — an unreadable own-record summary must not be treated as an
@@ -78,9 +86,26 @@ object CatchUpPolicy {
     }
 
     /**
+     * The counter decreased — a fresh epoch begins. Everything the new
+     * epoch reports is genuine walking; the only valid coverage is what this
+     * app wrote within the new epoch ([OwnStepsSummary.sinceTotal]). The
+     * reset happened unobserved, so the walked interval is unknown: spread
+     * the count at the maximum plausible cadence so the rate gate cannot
+     * refuse genuine steps over an unknowable interval.
+     */
+    private fun decideAfterReset(steps: Long, now: Long, todayStart: Long, own: OwnStepsSummary?): Decision {
+        val covered = own.epochSteps()
+        if (steps <= covered) return Decision.Covered
+        val count = steps - covered
+        val earliestPlausible = now - (count * 1000 / DeltaRatePolicy.MAX_STEPS_PER_SECOND).toLong()
+        val start = clampStart(minOf(own?.latestEndTime ?: todayStart, earliestPlausible), todayStart, now)
+        return Decision.Write(start = start, end = now, count = count)
+    }
+
+    /**
      * Restart on the same day the marker was written. The marker may lag
      * reality, so the gap is computed against the higher of the marker and
-     * the app's own records for today.
+     * the app's own records within the current epoch.
      */
     private fun decideSameDay(
         steps: Long,
@@ -90,12 +115,12 @@ object CatchUpPolicy {
         own: OwnStepsSummary?,
     ): Decision {
         if (steps <= lastWritten.endSteps) return Decision.Covered
-        val ownTotal = own?.total ?: return Decision.Defer(
+        if (own == null) return Decision.Defer(
             start = clampStart(lastWritten.endTime, todayStart, now),
             end = now,
             count = steps - lastWritten.endSteps,
         )
-        val covered = maxOf(lastWritten.endSteps, ownTotal)
+        val covered = maxOf(lastWritten.endSteps, own.epochSteps())
         if (steps <= covered) return Decision.Covered
         return Decision.Write(
             start = clampStart(lastWritten.endTime, todayStart, now),
@@ -107,11 +132,11 @@ object CatchUpPolicy {
     /**
      * Fresh install (no marker) or first sync of a new day. Distinguishes a
      * counter that kept counting across the day boundary from one that was
-     * reset (treadmill power-cycled): if the incoming value exceeds every
-     * counter value seen or written before, the counter continued and only
-     * the excess over the highest known value is new; otherwise the counter
-     * restarted from zero and everything it reports — minus what this app
-     * already wrote today — is new.
+     * reset while the app was dead (no decrease was observed live): if the
+     * incoming value exceeds every counter value seen or written before,
+     * the counter continued and only the excess over the highest known
+     * value is new; otherwise the counter restarted and everything it
+     * reports — minus what this app already wrote within the epoch — is new.
      */
     private fun decideAcrossDays(
         steps: Long,
@@ -135,7 +160,7 @@ object CatchUpPolicy {
             // full re-post.
             val covered = maxOf(
                 if (knownHigh == Long.MIN_VALUE) 0L else knownHigh,
-                own?.total ?: 0L,
+                own.epochSteps(),
             )
             if (steps <= covered) {
                 Decision.Covered
@@ -147,17 +172,23 @@ object CatchUpPolicy {
                 )
             }
         } else {
-            // Counter reset: today's epoch started at zero.
-            val ownTotal = own?.total
-            if (ownTotal != null && steps <= ownTotal) return Decision.Covered
+            // Counter reset inferred by magnitude alone.
             val start = clampStart(own?.latestEndTime ?: todayStart, todayStart, now)
-            if (ownTotal == null) {
+            if (own == null) {
                 Decision.Defer(start = start, end = now, count = steps)
             } else {
-                Decision.Write(start = start, end = now, count = steps - ownTotal)
+                val covered = own.epochSteps()
+                if (steps <= covered) Decision.Covered
+                else Decision.Write(start = start, end = now, count = steps - covered)
             }
         }
     }
+
+    /**
+     * Own steps within the current counter epoch; falls back to all of
+     * today's own steps when no epoch boundary is known.
+     */
+    private fun OwnStepsSummary?.epochSteps(): Long = this?.sinceTotal ?: this?.total ?: 0L
 
     private fun clampStart(start: Long, todayStart: Long, now: Long): Long =
         minOf(maxOf(start, todayStart), now - 1)

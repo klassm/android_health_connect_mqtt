@@ -433,6 +433,7 @@ class StepSyncService : LifecycleService() {
             settingsRepository.saveLastSeen(steps, now)
         }
         if (retained) reconcileAfterRetainedSnapshot = true
+        val previousCounter = calculator.currentLastSteps()
         when (val result = calculator.onMessage(steps, now)) {
             is DeltaResult.Record -> {
                 if (reconcileAfterRetainedSnapshot) {
@@ -465,7 +466,7 @@ class StepSyncService : LifecycleService() {
                     SyncStatusHolder.setError(RETRY_MESSAGE)
                 }
             }
-            DeltaResult.BaselineSet -> handleBaseline(steps, now)
+            DeltaResult.BaselineSet -> handleBaseline(steps, now, reset = isCounterReset(previousCounter, steps))
             DeltaResult.Skipped -> {
                 val retry = pendingRecord ?: return
                 if (pendingCovered(retry)) {
@@ -492,7 +493,16 @@ class StepSyncService : LifecycleService() {
         }
     }
 
-    private suspend fun handleBaseline(steps: Long, now: Long) {
+    /**
+     * A counter decrease is the one unambiguous reset signal: mid-session it
+     * is observed live against the in-memory position, after a restart
+     * against the last persisted one.
+     */
+    private fun isCounterReset(previous: Long?, steps: Long): Boolean =
+        if (previous != null) steps < previous
+        else persistedLastSeen?.let { steps < it.steps } == true
+
+    private suspend fun handleBaseline(steps: Long, now: Long, reset: Boolean = false) {
         var lastWritten = settingsRepository.loadLastWritten()
         var pendingWritten = true
         val pending = pendingRecord
@@ -520,6 +530,14 @@ class StepSyncService : LifecycleService() {
                 }
             }
         }
+        if (reset) {
+            Log.i(TAG, "counter decreased ($steps) — new counter epoch, coverage restarts at zero")
+            settingsRepository.saveEpochStart(now)
+            // The old marker is in dead-epoch units; keeping it would let it
+            // swallow the new session's first steps.
+            settingsRepository.saveLastWritten(0L, now)
+            lastWritten = LastWritten(0L, now)
+        }
         var catchUpWritten = true
         when (val decision = CatchUpPolicy.decide(
             CatchUpPolicy.Input(
@@ -528,7 +546,8 @@ class StepSyncService : LifecycleService() {
                 zone = ZoneId.systemDefault(),
                 lastWritten = lastWritten,
                 lastSeen = persistedLastSeen,
-                own = writer.ownStepsSummary(now),
+                own = writer.ownStepsSummary(now, settingsRepository.loadEpochStart()),
+                resetDetected = reset,
             )
         )) {
             CatchUpPolicy.Decision.None -> {}
@@ -574,9 +593,9 @@ class StepSyncService : LifecycleService() {
         // The persisted marker can lag reality (process death between a
         // successful write and persisting the marker), so also treat the
         // retry as covered when Health Connect already holds that many own
-        // steps for today.
-        val own = writer.ownStepsSummary(System.currentTimeMillis())
-        return own != null && own.total >= retry.endSteps
+        // steps within the current counter epoch.
+        val own = writer.ownStepsSummary(System.currentTimeMillis(), settingsRepository.loadEpochStart())
+        return own != null && (own.sinceTotal ?: own.total) >= retry.endSteps
     }
 
     private suspend fun saveLastWrittenIfNewer(endSteps: Long, endTime: Long) {
