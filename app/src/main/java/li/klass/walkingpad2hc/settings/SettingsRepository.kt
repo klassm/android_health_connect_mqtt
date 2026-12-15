@@ -86,15 +86,6 @@ class SettingsRepository(private val context: Context) {
         return LastSeen(steps, at)
     }
 
-    /** Wall-clock time the current counter epoch started (last observed counter decrease). */
-    suspend fun saveEpochStart(at: Long) {
-        context.dataStore.edit { prefs ->
-            prefs[EPOCH_START] = at
-        }
-    }
-
-    suspend fun loadEpochStart(): Long? = context.dataStore.data.first()[EPOCH_START]
-
     companion object {
         val LAST_WRITTEN_END_STEPS = longPreferencesKey("lastWrittenEndSteps")
         val LAST_WRITTEN_END_TIME = longPreferencesKey("lastWrittenEndTime")
@@ -104,7 +95,6 @@ class SettingsRepository(private val context: Context) {
         val PENDING_END = longPreferencesKey("pendingEnd")
         val PENDING_COUNT = longPreferencesKey("pendingCount")
         val PENDING_END_STEPS = longPreferencesKey("pendingEndSteps")
-        val EPOCH_START = longPreferencesKey("epochStart")
     }
 }
 
