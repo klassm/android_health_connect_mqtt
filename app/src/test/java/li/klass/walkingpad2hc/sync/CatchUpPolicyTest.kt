@@ -4,7 +4,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.Instant
 import java.time.ZoneId
-import li.klass.walkingpad2hc.settings.LastSeen
 import li.klass.walkingpad2hc.settings.LastWritten
 
 /**
@@ -23,10 +22,10 @@ class CatchUpPolicyTest {
     private fun decide(
         steps: Long,
         lastWritten: LastWritten? = null,
-        lastSeen: LastSeen? = null,
         own: OwnStepsSummary? = null,
+        retained: Boolean = false,
     ): CatchUpPolicy.Decision = CatchUpPolicy.decide(
-        CatchUpPolicy.Input(steps, now, zone, lastWritten, lastSeen, own)
+        CatchUpPolicy.Input(steps, now, zone, lastWritten, own, retained)
     )
 
     // ---- zero steps ------------------------------------------------------
@@ -34,24 +33,6 @@ class CatchUpPolicyTest {
     @Test
     fun `zero steps never writes`() {
         assertEquals(CatchUpPolicy.Decision.None, decide(0L, LastWritten(5_000, yesterdayEvening)))
-    }
-
-    // ---- transient zero at treadmill power-off (Dec 15 regression) --------
-
-    @Test
-    fun `transient zero at power-off then resumed accumulated total stays covered`() {
-        // The treadmill publishes stepsTotal=0 as it powers off, then on the
-        // next start RESUMES at its accumulated total. The zero poisoned
-        // lastSeen, but the marker still holds the last posted position and
-        // the resumed total is fully covered by it — honoring the decrease
-        // instead re-posted the full total on every power cycle.
-        val lastWritten = LastWritten(9_000, yesterdayEvening)
-        val lastSeen = LastSeen(0, todayMorning)
-        val own = OwnStepsSummary(0L, null)
-        assertEquals(
-            CatchUpPolicy.Decision.Covered,
-            decide(9_000, lastWritten, lastSeen, own),
-        )
     }
 
     // ---- fresh install (no marker) ----------------------------------------
@@ -145,76 +126,78 @@ class CatchUpPolicyTest {
     }
 
     // ---- first sync of a new day -------------------------------------------
+    // The publisher's stepsTotal is a DAILY accumulator (source-confirmed):
+    // yesterday's marker positions are not coverage for today — only what
+    // this app already wrote to HC today counts.
 
     @Test
     fun `new day with reset counter writes the full counter`() {
         val lastWritten = LastWritten(8_000, yesterdayEvening)
-        val lastSeen = LastSeen(8_000, yesterdayEvening)
         val own = OwnStepsSummary(0L, null)
         assertEquals(
             CatchUpPolicy.Decision.Write(todayStart, now, 3_000),
-            decide(3_000, lastWritten, lastSeen, own),
+            decide(3_000, lastWritten, own = own),
         )
     }
 
     @Test
     fun `new day with reset counter is covered when HC already holds it`() {
         val lastWritten = LastWritten(8_000, yesterdayEvening)
-        val lastSeen = LastSeen(8_000, yesterdayEvening)
         val own = OwnStepsSummary(4_000, todayMorning)
-        assertEquals(CatchUpPolicy.Decision.Covered, decide(3_000, lastWritten, lastSeen, own))
+        assertEquals(CatchUpPolicy.Decision.Covered, decide(3_000, lastWritten, own = own))
     }
 
     @Test
     fun `new day with reset counter and unreadable HC summary defers`() {
         val lastWritten = LastWritten(8_000, yesterdayEvening)
-        val lastSeen = LastSeen(8_000, yesterdayEvening)
         assertEquals(
             CatchUpPolicy.Decision.Defer(todayStart, now, 3_000),
-            decide(3_000, lastWritten, lastSeen, own = null),
+            decide(3_000, lastWritten, own = null),
         )
     }
 
     @Test
-    fun `new day with counter that kept counting writes only the excess over the last known value`() {
-        // Regression: this used to re-post the full counter including
-        // everything already written yesterday.
+    fun `new day ignores yesterday's marker as coverage`() {
+        // Regression (D8 era): yesterday's marker was used as coverage for
+        // today's counter, under-counting genuine new-day steps. The counter
+        // is a daily accumulator — today's coverage is today's own records.
         val lastWritten = LastWritten(8_000, yesterdayEvening)
-        val lastSeen = LastSeen(8_000, yesterdayEvening)
         val own = OwnStepsSummary(0L, null)
         assertEquals(
-            CatchUpPolicy.Decision.Write(todayStart, now, 600),
-            decide(8_600, lastWritten, lastSeen, own),
+            CatchUpPolicy.Decision.Write(todayStart, now, 9_000),
+            decide(9_000, lastWritten, own = own),
         )
     }
 
     @Test
-    fun `new day with counter at the last known value is covered`() {
+    fun `new day gap is capped by own HC records`() {
         val lastWritten = LastWritten(8_000, yesterdayEvening)
-        val lastSeen = LastSeen(8_000, yesterdayEvening)
-        val own = OwnStepsSummary(0L, null)
-        assertEquals(CatchUpPolicy.Decision.Covered, decide(8_000, lastWritten, lastSeen, own))
-    }
-
-    @Test
-    fun `new day continuation is also capped by own HC records`() {
-        val lastWritten = LastWritten(8_000, yesterdayEvening)
-        val lastSeen = LastSeen(8_000, yesterdayEvening)
         val ownLatest = now - 120_000
         val own = OwnStepsSummary(8_500, ownLatest)
         assertEquals(
             CatchUpPolicy.Decision.Write(ownLatest, now, 100),
-            decide(8_600, lastWritten, lastSeen, own),
+            decide(8_600, lastWritten, own = own),
         )
     }
 
     @Test
-    fun `new day without lastSeen falls back to the marker for continuation`() {
+    fun `retained snapshot equal to yesterday's total is covered`() {
+        // The broker's retained replay may still be yesterday's final
+        // publish — it must never be written into today. The unposted gap
+        // self-heals on the next live message (under-count bias).
         val lastWritten = LastWritten(8_000, yesterdayEvening)
         val own = OwnStepsSummary(0L, null)
         assertEquals(
-            CatchUpPolicy.Decision.Write(todayStart, now, 1_000),
-            decide(9_000, lastWritten, lastSeen = null, own = own),
+            CatchUpPolicy.Decision.Covered,
+            decide(8_000, lastWritten, own = own, retained = true),
+        )
+    }
+
+    @Test
+    fun `retained snapshot on a fresh install never writes`() {
+        assertEquals(
+            CatchUpPolicy.Decision.Covered,
+            decide(4_500, lastWritten = null, own = OwnStepsSummary(0L, null), retained = true),
         )
     }
 
@@ -222,7 +205,7 @@ class CatchUpPolicyTest {
     fun `no state at all with unreadable HC summary defers`() {
         assertEquals(
             CatchUpPolicy.Decision.Defer(todayStart, now, 4_500),
-            decide(4_500, lastWritten = null, lastSeen = null, own = null),
+            decide(4_500, lastWritten = null, own = null),
         )
     }
 }

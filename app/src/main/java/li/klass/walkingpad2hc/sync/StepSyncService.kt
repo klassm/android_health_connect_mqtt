@@ -68,19 +68,21 @@ class StepSyncService : LifecycleService() {
     @Volatile
     private var destroyed = false
     private var pendingRecord: DeltaResult.Record? = null
-    // A retained message is the broker's stored snapshot (replayed on every
-    // subscribe), NOT proof of what Health Connect already holds. After any
-    // retained message the calculator's baseline may be stale-low (e.g.
-    // stepsTotal: 0 replayed after a treadmill reboot), so the next live
-    // delta (counter − baseline) would re-post already-written steps as one
-    // record — slow enough to pass the rate guard. Route it through the
-    // catch-up reconciliation instead, which caps coverage at
-    // max(lastWritten marker, own Health Connect records).
-    private var reconcileAfterRetainedSnapshot = false
+    // Two events make the calculator's baseline untrustworthy, and the next
+    // delta (counter − baseline) would re-post already-written steps —
+    // possibly slowly enough to pass the rate guard:
+    //  - a retained message: the broker's stored snapshot, replayed on every
+    //    subscribe, NOT proof of what Health Connect holds (and on a new day
+    //    it may still be yesterday's final total);
+    //  - a live counter decrease: the upstream daily accumulator published a
+    //    0/low value around a restart or day rollover and may resume at the
+    //    restored daily total.
+    // Both arm this flag: the next delta routes through the catch-up
+    // reconciliation instead of being written blindly.
+    private var reconcileNextDelta = false
     private var connectivityManager: ConnectivityManager? = null
     @Volatile
     private var lastPersistedSeenSteps: Long? = null
-    private var persistedLastSeen: LastSeen? = null
     private val initOnce = AtomicBoolean(false)
     private val retryScheduled = AtomicBoolean(false)
     private var lastGateEvalMillis = 0L
@@ -140,7 +142,6 @@ class StepSyncService : LifecycleService() {
                 }
                 val lastSeen = settingsRepository.loadLastSeen()
                 lastPersistedSeenSteps = lastSeen?.steps
-                persistedLastSeen = lastSeen
                 if (lastSeen != null) {
                     SyncStatusHolder.update { status ->
                         if (status.mqttSteps == null) status.copy(
@@ -432,14 +433,15 @@ class StepSyncService : LifecycleService() {
             lastPersistedSeenSteps = steps
             settingsRepository.saveLastSeen(steps, now)
         }
-        if (retained) reconcileAfterRetainedSnapshot = true
+        if (retained) reconcileNextDelta = true
+        val previous = calculator.currentLastSteps()
         when (val result = calculator.onMessage(steps, now)) {
             is DeltaResult.Record -> {
-                if (reconcileAfterRetainedSnapshot) {
-                    reconcileAfterRetainedSnapshot = false
+                if (reconcileNextDelta) {
+                    reconcileNextDelta = false
                     Log.i(
                         TAG,
-                        "delta after retained snapshot — routing through reconciliation " +
+                        "delta after snapshot/decrease — routing through reconciliation " +
                             "(counter=$steps, raw delta=+${result.count})"
                     )
                     // The calculator already sits at the snapshot position;
@@ -465,7 +467,17 @@ class StepSyncService : LifecycleService() {
                     SyncStatusHolder.setError(RETRY_MESSAGE)
                 }
             }
-            DeltaResult.BaselineSet -> handleBaseline(steps, now)
+            DeltaResult.BaselineSet -> {
+                // A live decrease means the upstream daily accumulator
+                // published a fresh 0/low value (day rollover or restart).
+                // It may resume at the restored daily total, so the next
+                // delta must reconcile instead of blind-diffing from here.
+                if (previous != null && steps < previous) {
+                    reconcileNextDelta = true
+                    Log.i(TAG, "counter decreased ($previous -> $steps) — next delta routes through reconciliation")
+                }
+                handleBaseline(steps, now, retained)
+            }
             DeltaResult.Skipped -> {
                 val retry = pendingRecord ?: return
                 if (pendingCovered(retry)) {
@@ -492,7 +504,7 @@ class StepSyncService : LifecycleService() {
         }
     }
 
-    private suspend fun handleBaseline(steps: Long, now: Long) {
+    private suspend fun handleBaseline(steps: Long, now: Long, retained: Boolean = false) {
         var lastWritten = settingsRepository.loadLastWritten()
         var pendingWritten = true
         val pending = pendingRecord
@@ -527,8 +539,8 @@ class StepSyncService : LifecycleService() {
                 now = now,
                 zone = ZoneId.systemDefault(),
                 lastWritten = lastWritten,
-                lastSeen = persistedLastSeen,
                 own = writer.ownStepsSummary(now),
+                retained = retained,
             )
         )) {
             CatchUpPolicy.Decision.None -> {}
